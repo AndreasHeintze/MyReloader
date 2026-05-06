@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: min-app
+  annotations:
+    reloader.lucentic.com/auto: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - name: nginx
+        image: nginx
+        resources:
+          requests:
+            memory: "64Mi"
+            cpu: "50m"
+          limits:
+            memory: "128Mi"
+            cpu: "100m"
+        command: ["/bin/sh", "-c"]
+        args:
+          - 'echo "<h1>Lucentic Secret Monitor</h1><p>Current Secret: <b>$DB_PASSWORD</b></p>" > /usr/share/nginx/html/index.html && nginx -g "daemon off;"'
+        env:
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mitt-losen
+              key: password
+        - name: APP_COLOR
+          valueFrom:
+            configMapKeyRef:
+              name: my-config
+              key: app-color
