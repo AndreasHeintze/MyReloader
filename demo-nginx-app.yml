@@ -1,9 +1,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: min-app
+  name: demo-nginx-app
   annotations:
-    reloader.lucentic.com/auto: "true"
+    reloader.heintze.se/auto: "true"
 spec:
   replicas: 1
   selector:
@@ -26,12 +26,12 @@ spec:
             cpu: "100m"
         command: ["/bin/sh", "-c"]
         args:
-          - 'echo "<h1>Lucentic Secret Monitor</h1><p>Current Secret: <b>$DB_PASSWORD</b></p>" > /usr/share/nginx/html/index.html && nginx -g "daemon off;"'
+          - 'echo "<h1>My Secret Monitor</h1><p>Current DB_PASSWORD: <b>$DB_PASSWORD</b></p>" > /usr/share/nginx/html/index.html && nginx -g "daemon off;"'
         env:
         - name: DB_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: mitt-losen
+              name: db-password
               key: password
         - name: APP_COLOR
           valueFrom:

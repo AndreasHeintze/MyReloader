@@ -35,8 +35,8 @@ const (
 	Secret    ResourceType = "Secret"
 	ConfigMap ResourceType = "ConfigMap"
 
-	AnnotationAuto   = "reloader.lucentic.com/auto"
-	AnnotationPrefix = "reloader.lucentic.com"
+	AnnotationAuto   = "reloader.heintze.se/auto"
+	AnnotationPrefix = "reloader.heintze.se"
 )
 
 type Controller struct {
