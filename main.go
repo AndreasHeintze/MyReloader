@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"os"
@@ -14,6 +14,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -27,6 +28,17 @@ import (
 	"k8s.io/client-go/util/workqueue"
 )
 
+// ResourceType provides type safety for our resources
+type ResourceType string
+
+const (
+	Secret    ResourceType = "Secret"
+	ConfigMap ResourceType = "ConfigMap"
+
+	AnnotationAuto   = "reloader.lucentic.com/auto"
+	AnnotationPrefix = "reloader.lucentic.com"
+)
+
 type Controller struct {
 	clientset          *kubernetes.Clientset
 	deploymentInformer cache.SharedIndexInformer
@@ -36,10 +48,12 @@ type Controller struct {
 }
 
 func main() {
+	defer runtime.HandleCrash()
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
-	slog.Info("Starting Reloader Controller 6.1 (The Optimized Edition)")
+	slog.Info("Starting Reloader Controller 7.3 (The Final Perfect Edition)")
 
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -72,11 +86,12 @@ func main() {
 		queue:              workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
 	}
 
-	handleResourceEvent := func(obj interface{}, resourceType string) {
+	// 1. Handle Secret/ConfigMap events
+	handleResourceEvent := func(obj interface{}, resourceType ResourceType) {
 		var name, namespace string
 		var dataHash string
 
-		if resourceType == "Secret" {
+		if resourceType == Secret {
 			s := obj.(*v1.Secret)
 			name, namespace = s.Name, s.Namespace
 			dataHash = getSecretHash(s)
@@ -92,11 +107,11 @@ func main() {
 		for _, d := range deployments {
 			deploy := d.(*appsv1.Deployment)
 			if deploy.Namespace == namespace &&
-				deploy.Annotations["reloader.lucentic.com/auto"] == "true" &&
+				deploy.Annotations[AnnotationAuto] == "true" &&
 				isUsingResource(deploy, name, resourceType) {
 
-				annotationKey := fmt.Sprintf("reloader.lucentic.com/%s-%s-hash", resourceType, name)
-				oldHash := deploy.Spec.Template.Annotations[annotationKey]
+				annotKey := hashKey(resourceType, name)
+				oldHash := deploy.Spec.Template.Annotations[annotKey]
 
 				if oldHash != dataHash {
 					key := fmt.Sprintf("%s/%s", deploy.Namespace, deploy.Name)
@@ -107,24 +122,25 @@ func main() {
 		}
 	}
 
+	// 2. Handle Deployment events
 	handleDeploymentEvent := func(obj interface{}) {
 		deploy := obj.(*appsv1.Deployment)
-		if deploy.Annotations["reloader.lucentic.com/auto"] != "true" {
+		if deploy.Annotations[AnnotationAuto] != "true" {
 			return
 		}
 
 		needsRestart := false
+		allContainers := getContainers(deploy) // Use safe helper
 
-		// We use a label to break out of nested loops quickly
-		CheckLoop:
-		for _, container := range deploy.Spec.Template.Spec.Containers {
+	CheckLoop:
+		for _, container := range allContainers {
 			// 1. Check Env
 			for _, env := range container.Env {
 				if env.ValueFrom != nil {
 					if env.ValueFrom.SecretKeyRef != nil {
 						sName := env.ValueFrom.SecretKeyRef.Name
 						if sObj, exists, _ := secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-							if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] {
+							if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[hashKey(Secret, sName)] {
 								needsRestart = true
 								break CheckLoop
 							}
@@ -133,7 +149,7 @@ func main() {
 					if env.ValueFrom.ConfigMapKeyRef != nil {
 						cmName := env.ValueFrom.ConfigMapKeyRef.Name
 						if cmObj, exists, _ := configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-							if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] {
+							if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[hashKey(ConfigMap, cmName)] {
 								needsRestart = true
 								break CheckLoop
 							}
@@ -146,7 +162,7 @@ func main() {
 				if envFrom.SecretRef != nil {
 					sName := envFrom.SecretRef.Name
 					if sObj, exists, _ := secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-						if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] {
+						if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[hashKey(Secret, sName)] {
 							needsRestart = true
 							break CheckLoop
 						}
@@ -155,7 +171,7 @@ func main() {
 				if envFrom.ConfigMapRef != nil {
 					cmName := envFrom.ConfigMapRef.Name
 					if cmObj, exists, _ := configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-						if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] {
+						if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[hashKey(ConfigMap, cmName)] {
 							needsRestart = true
 							break CheckLoop
 						}
@@ -170,7 +186,7 @@ func main() {
 				if vol.Secret != nil {
 					sName := vol.Secret.SecretName
 					if sObj, exists, _ := secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-						if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] {
+						if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[hashKey(Secret, sName)] {
 							needsRestart = true
 							break
 						}
@@ -179,7 +195,7 @@ func main() {
 				if vol.ConfigMap != nil {
 					cmName := vol.ConfigMap.Name
 					if cmObj, exists, _ := configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-						if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] {
+						if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[hashKey(ConfigMap, cmName)] {
 							needsRestart = true
 							break
 						}
@@ -191,18 +207,28 @@ func main() {
 		if needsRestart {
 			key := fmt.Sprintf("%s/%s", deploy.Namespace, deploy.Name)
 			c.queue.Add(key)
-			slog.Info("Queueing deployment due to outdated hashes on startup/update", "deployment", key)
+			slog.Info("Queueing deployment due to outdated hashes (Startup check)", "deployment", key)
 		}
 	}
 
 	secretInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { handleResourceEvent(obj, "Secret") },
-		UpdateFunc: func(oldObj, newObj interface{}) { handleResourceEvent(newObj, "Secret") },
+		AddFunc: func(obj interface{}) { handleResourceEvent(obj, Secret) },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			if oldObj.(*v1.Secret).ResourceVersion == newObj.(*v1.Secret).ResourceVersion {
+				return
+			}
+			handleResourceEvent(newObj, Secret)
+		},
 	})
 
 	configMapInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(obj interface{}) { handleResourceEvent(obj, "ConfigMap") },
-		UpdateFunc: func(oldObj, newObj interface{}) { handleResourceEvent(newObj, "ConfigMap") },
+		AddFunc: func(obj interface{}) { handleResourceEvent(obj, ConfigMap) },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			if oldObj.(*v1.ConfigMap).ResourceVersion == newObj.(*v1.ConfigMap).ResourceVersion {
+				return
+			}
+			handleResourceEvent(newObj, ConfigMap)
+		},
 	})
 
 	deploymentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -226,7 +252,6 @@ func main() {
 		close(stopCh)
 	}()
 
-	go wait.Until(c.runWorker, time.Second, stopCh)
 	go factory.Start(stopCh)
 
 	slog.Info("Waiting for cache sync...")
@@ -234,8 +259,22 @@ func main() {
 		return
 	}
 
-	slog.Info("Reloader is active. Perfect sync enabled.")
+	go wait.Until(c.runWorker, time.Second, stopCh)
+
+	slog.Info("Reloader is active. Monitoring for changes.")
 	<-stopCh
+}
+
+func hashKey(resourceType ResourceType, name string) string {
+	return fmt.Sprintf("%s/%s-%s-hash", AnnotationPrefix, resourceType, name)
+}
+
+func getContainers(deploy *appsv1.Deployment) []v1.Container {
+	// Create a fresh slice to avoid modifying the original
+	c := make([]v1.Container, 0, len(deploy.Spec.Template.Spec.Containers)+len(deploy.Spec.Template.Spec.InitContainers))
+	c = append(c, deploy.Spec.Template.Spec.Containers...)
+	c = append(c, deploy.Spec.Template.Spec.InitContainers...)
+	return c
 }
 
 func getSecretHash(s *v1.Secret) string {
@@ -244,7 +283,7 @@ func getSecretHash(s *v1.Secret) string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	h := sha1.New()
+	h := sha256.New()
 	for _, k := range keys {
 		h.Write([]byte(k))
 		h.Write(s.Data[k])
@@ -258,7 +297,7 @@ func getConfigMapHash(cm *v1.ConfigMap) string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	h := sha1.New()
+	h := sha256.New()
 	for _, k := range keys {
 		h.Write([]byte(k))
 		h.Write([]byte(cm.Data[k]))
@@ -296,8 +335,16 @@ func (c *Controller) syncDeployment(key string) error {
 	}
 
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		deploy, err := c.clientset.AppsV1().Deployments(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+		// New context per iteration to avoid timeout across retries (Point 1 of latest feedback)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		deploy, err := c.clientset.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
+			if errors.IsNotFound(err) {
+				slog.Info("Deployment no longer exists, skipping", "key", key)
+				return nil
+			}
 			return err
 		}
 
@@ -305,20 +352,34 @@ func (c *Controller) syncDeployment(key string) error {
 			deploy.Spec.Template.Annotations = make(map[string]string)
 		}
 
-		// Update hashes for ALL resources used by this deployment
-		// 1. Env/EnvFrom
-		for _, container := range deploy.Spec.Template.Spec.Containers {
+		hasChanged := false
+		allContainers := getContainers(deploy)
+
+		// 1. Env & EnvFrom
+		for _, container := range allContainers {
 			for _, env := range container.Env {
-				if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
-					sName := env.ValueFrom.SecretKeyRef.Name
-					if sObj, exists, _ := c.secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-						deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] = getSecretHash(sObj.(*v1.Secret))
+				if env.ValueFrom != nil {
+					if env.ValueFrom.SecretKeyRef != nil {
+						sName := env.ValueFrom.SecretKeyRef.Name
+						if sObj, exists, _ := c.secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
+							newHash := getSecretHash(sObj.(*v1.Secret))
+							annotKey := hashKey(Secret, sName)
+							if deploy.Spec.Template.Annotations[annotKey] != newHash {
+								deploy.Spec.Template.Annotations[annotKey] = newHash
+								hasChanged = true
+							}
+						}
 					}
-				}
-				if env.ValueFrom != nil && env.ValueFrom.ConfigMapKeyRef != nil {
-					cmName := env.ValueFrom.ConfigMapKeyRef.Name
-					if cmObj, exists, _ := c.configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-						deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] = getConfigMapHash(cmObj.(*v1.ConfigMap))
+					if env.ValueFrom.ConfigMapKeyRef != nil {
+						cmName := env.ValueFrom.ConfigMapKeyRef.Name
+						if cmObj, exists, _ := c.configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
+							newHash := getConfigMapHash(cmObj.(*v1.ConfigMap))
+							annotKey := hashKey(ConfigMap, cmName)
+							if deploy.Spec.Template.Annotations[annotKey] != newHash {
+								deploy.Spec.Template.Annotations[annotKey] = newHash
+								hasChanged = true
+							}
+						}
 					}
 				}
 			}
@@ -326,67 +387,93 @@ func (c *Controller) syncDeployment(key string) error {
 				if envFrom.SecretRef != nil {
 					sName := envFrom.SecretRef.Name
 					if sObj, exists, _ := c.secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-						deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] = getSecretHash(sObj.(*v1.Secret))
+						newHash := getSecretHash(sObj.(*v1.Secret))
+						annotKey := hashKey(Secret, sName)
+						if deploy.Spec.Template.Annotations[annotKey] != newHash {
+							deploy.Spec.Template.Annotations[annotKey] = newHash
+							hasChanged = true
+						}
 					}
 				}
 				if envFrom.ConfigMapRef != nil {
 					cmName := envFrom.ConfigMapRef.Name
 					if cmObj, exists, _ := c.configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-						deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] = getConfigMapHash(cmObj.(*v1.ConfigMap))
+						newHash := getConfigMapHash(cmObj.(*v1.ConfigMap))
+						annotKey := hashKey(ConfigMap, cmName)
+						if deploy.Spec.Template.Annotations[annotKey] != newHash {
+							deploy.Spec.Template.Annotations[annotKey] = newHash
+							hasChanged = true
+						}
 					}
 				}
 			}
 		}
+
 		// 2. Volumes
 		for _, vol := range deploy.Spec.Template.Spec.Volumes {
 			if vol.Secret != nil {
 				sName := vol.Secret.SecretName
 				if sObj, exists, _ := c.secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
-					deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/Secret-%s-hash", sName)] = getSecretHash(sObj.(*v1.Secret))
+					newHash := getSecretHash(sObj.(*v1.Secret))
+					annotKey := hashKey(Secret, sName)
+					if deploy.Spec.Template.Annotations[annotKey] != newHash {
+						deploy.Spec.Template.Annotations[annotKey] = newHash
+						hasChanged = true
+					}
 				}
 			}
 			if vol.ConfigMap != nil {
 				cmName := vol.ConfigMap.Name
 				if cmObj, exists, _ := c.configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
-					deploy.Spec.Template.Annotations[fmt.Sprintf("reloader.lucentic.com/ConfigMap-%s-hash", cmName)] = getConfigMapHash(cmObj.(*v1.ConfigMap))
+					newHash := getConfigMapHash(cmObj.(*v1.ConfigMap))
+					annotKey := hashKey(ConfigMap, cmName)
+					if deploy.Spec.Template.Annotations[annotKey] != newHash {
+						deploy.Spec.Template.Annotations[annotKey] = newHash
+						hasChanged = true
+					}
 				}
 			}
 		}
 
-		deploy.Spec.Template.Annotations["reloader.lucentic.com/restartedAt"] = time.Now().Format(time.RFC3339)
+		if hasChanged {
+			deploy.Spec.Template.Annotations[AnnotationPrefix+"/restartedAt"] = time.Now().Format(time.RFC3339)
+			slog.Info("Worker: Syncing and updating hashes", "deployment", key)
+			_, err = c.clientset.AppsV1().Deployments(namespace).Update(ctx, deploy, metav1.UpdateOptions{})
+			return err
+		}
 
-		slog.Info("Worker: Syncing and updating hashes", "deployment", key)
-		_, err = c.clientset.AppsV1().Deployments(namespace).Update(context.TODO(), deploy, metav1.UpdateOptions{})
-		return err
+		slog.Debug("Worker: No changes detected", "deployment", key)
+		return nil
 	})
 }
 
-func isUsingResource(deploy *appsv1.Deployment, resourceName string, resourceType string) bool {
-	for _, container := range deploy.Spec.Template.Spec.Containers {
+func isUsingResource(deploy *appsv1.Deployment, resourceName string, resourceType ResourceType) bool {
+	allContainers := getContainers(deploy)
+	for _, container := range allContainers {
 		for _, env := range container.Env {
 			if env.ValueFrom != nil {
-				if resourceType == "Secret" && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == resourceName {
+				if resourceType == Secret && env.ValueFrom.SecretKeyRef != nil && env.ValueFrom.SecretKeyRef.Name == resourceName {
 					return true
 				}
-				if resourceType == "ConfigMap" && env.ValueFrom.ConfigMapKeyRef != nil && env.ValueFrom.ConfigMapKeyRef.Name == resourceName {
+				if resourceType == ConfigMap && env.ValueFrom.ConfigMapKeyRef != nil && env.ValueFrom.ConfigMapKeyRef.Name == resourceName {
 					return true
 				}
 			}
 		}
 		for _, envFrom := range container.EnvFrom {
-			if resourceType == "Secret" && envFrom.SecretRef != nil && envFrom.SecretRef.Name == resourceName {
+			if resourceType == Secret && envFrom.SecretRef != nil && envFrom.SecretRef.Name == resourceName {
 				return true
 			}
-			if resourceType == "ConfigMap" && envFrom.ConfigMapRef != nil && envFrom.ConfigMapRef.Name == resourceName {
+			if resourceType == ConfigMap && envFrom.ConfigMapRef != nil && envFrom.ConfigMapRef.Name == resourceName {
 				return true
 			}
 		}
 	}
 	for _, vol := range deploy.Spec.Template.Spec.Volumes {
-		if resourceType == "Secret" && vol.Secret != nil && vol.Secret.SecretName == resourceName {
+		if resourceType == Secret && vol.Secret != nil && vol.Secret.SecretName == resourceName {
 			return true
 		}
-		if resourceType == "ConfigMap" && vol.ConfigMap != nil && vol.ConfigMap.Name == resourceName {
+		if resourceType == ConfigMap && vol.ConfigMap != nil && vol.ConfigMap.Name == resourceName {
 			return true
 		}
 	}
