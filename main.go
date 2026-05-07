@@ -50,10 +50,18 @@ type Controller struct {
 func main() {
 	defer runtime.HandleCrash()
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	logLevel := slog.LevelInfo
+	if os.Getenv("DEBUG") == "true" {
+		logLevel = slog.LevelDebug
+	}
+
+	opts := &slog.HandlerOptions{
+		Level: logLevel,
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, opts))
 	slog.SetDefault(logger)
 
-	slog.Info("Starting Reloader Controller 7.3 (The Final Perfect Edition)")
+	slog.Info("Starting Reloader Controller 7.3")
 
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -102,7 +110,8 @@ func main() {
 		}
 
 		deployments := deploymentInformer.GetStore().List()
-		slog.Info(fmt.Sprintf("[%s] Event received", resourceType), "name", name, "cachedDeployments", len(deployments))
+
+		slog.Debug(fmt.Sprintf("[%s] Event received", resourceType), "name", name, "cachedDeployments", len(deployments))
 
 		for _, d := range deployments {
 			deploy := d.(*appsv1.Deployment)
