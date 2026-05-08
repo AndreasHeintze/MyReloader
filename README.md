@@ -62,3 +62,5 @@ Unlike simpler controllers that only listen for `UPDATE` events, this reloader i
 By comparing the SHA256 hash of the cluster's data with a specialized annotation on the Deployment (`reloader.heintze.se/Secret-<name>-hash`), it guarantees **Eventually Consistent** configuration state without the fragility of event-only systems.
 
 ---
+
+*Ideal for multi-tenant architectures where configuration consistency across hundreds of deployments is critical.*

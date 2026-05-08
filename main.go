@@ -61,7 +61,7 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, opts))
 	slog.SetDefault(logger)
 
-	slog.Info("Starting Reloader Controller 7.3")
+	slog.Info("Starting Reloader Controller 7.4")
 
 	config, err := rest.InClusterConfig()
 	if err != nil {
