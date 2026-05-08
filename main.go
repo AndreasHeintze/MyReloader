@@ -111,7 +111,7 @@ func main() {
 
 		deployments := deploymentInformer.GetStore().List()
 
-		slog.Debug(fmt.Sprintf("[%s] Event received", resourceType), "name", name, "cachedDeployments", len(deployments))
+		slog.Debug(fmt.Sprintf("[%s] Event received", resourceType), "namespace", namespace, "name", name, "cachedDeployments", len(deployments))
 
 		for _, d := range deployments {
 			deploy := d.(*appsv1.Deployment)
@@ -134,14 +134,17 @@ func main() {
 	// 2. Handle Deployment events
 	handleDeploymentEvent := func(obj interface{}) {
 		deploy := obj.(*appsv1.Deployment)
+		
 		if deploy.Annotations[AnnotationAuto] != "true" {
 			return
 		}
 
+		slog.Debug(fmt.Sprintf("[%s] Event received", "Deployment"), "namespace", deploy.Namespace, "name", deploy.Name)
+
 		needsRestart := false
 		allContainers := getContainers(deploy) // Use safe helper
 
-	CheckLoop:
+		LoopStart:
 		for _, container := range allContainers {
 			// 1. Check Env
 			for _, env := range container.Env {
@@ -151,7 +154,7 @@ func main() {
 						if sObj, exists, _ := secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
 							if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[hashKey(Secret, sName)] {
 								needsRestart = true
-								break CheckLoop
+								break LoopStart
 							}
 						}
 					}
@@ -160,12 +163,13 @@ func main() {
 						if cmObj, exists, _ := configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
 							if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[hashKey(ConfigMap, cmName)] {
 								needsRestart = true
-								break CheckLoop
+								break LoopStart
 							}
 						}
 					}
 				}
 			}
+
 			// 2. Check EnvFrom
 			for _, envFrom := range container.EnvFrom {
 				if envFrom.SecretRef != nil {
@@ -173,7 +177,7 @@ func main() {
 					if sObj, exists, _ := secretInformer.GetStore().GetByKey(deploy.Namespace + "/" + sName); exists {
 						if getSecretHash(sObj.(*v1.Secret)) != deploy.Spec.Template.Annotations[hashKey(Secret, sName)] {
 							needsRestart = true
-							break CheckLoop
+							break LoopStart
 						}
 					}
 				}
@@ -182,7 +186,7 @@ func main() {
 					if cmObj, exists, _ := configMapInformer.GetStore().GetByKey(deploy.Namespace + "/" + cmName); exists {
 						if getConfigMapHash(cmObj.(*v1.ConfigMap)) != deploy.Spec.Template.Annotations[hashKey(ConfigMap, cmName)] {
 							needsRestart = true
-							break CheckLoop
+							break LoopStart
 						}
 					}
 				}
@@ -221,7 +225,9 @@ func main() {
 	}
 
 	secretInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { handleResourceEvent(obj, Secret) },
+		AddFunc: func(obj interface{}) {
+			handleResourceEvent(obj, Secret)
+		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if oldObj.(*v1.Secret).ResourceVersion == newObj.(*v1.Secret).ResourceVersion {
 				return
@@ -231,7 +237,9 @@ func main() {
 	})
 
 	configMapInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { handleResourceEvent(obj, ConfigMap) },
+		AddFunc: func(obj interface{}) {
+			handleResourceEvent(obj, ConfigMap)
+		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if oldObj.(*v1.ConfigMap).ResourceVersion == newObj.(*v1.ConfigMap).ResourceVersion {
 				return
@@ -241,7 +249,9 @@ func main() {
 	})
 
 	deploymentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { handleDeploymentEvent(obj) },
+		AddFunc: func(obj interface{}) {
+			handleDeploymentEvent(obj)
+		},
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			if oldObj.(*appsv1.Deployment).ResourceVersion == newObj.(*appsv1.Deployment).ResourceVersion {
 				return
