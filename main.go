@@ -134,7 +134,7 @@ func main() {
 	// 2. Handle Deployment events
 	handleDeploymentEvent := func(obj interface{}) {
 		deploy := obj.(*appsv1.Deployment)
-		
+
 		if deploy.Annotations[AnnotationAuto] != "true" {
 			return
 		}
@@ -144,7 +144,7 @@ func main() {
 		needsRestart := false
 		allContainers := getContainers(deploy) // Use safe helper
 
-		LoopStart:
+	LoopStart:
 		for _, container := range allContainers {
 			// 1. Check Env
 			for _, env := range container.Env {
